@@ -2,12 +2,16 @@
 Description=Cross-repository Btrfs deduplication
 
 [Service]
+RuntimeDirectory=project-bees-sort
+RuntimeDirectoryMode=0700
+Environment=SQLITE_TMPDIR=%t/project-bees-sort
+TimeoutStopSec=60s
 ExecStart=%h/.local/bin/project-bees
 Restart=on-failure
 RestartSec=15s
 Nice=19
-IOSchedulingClass=best-effort
-IOSchedulingPriority=7
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
 IOWeight=10
 MemoryHigh=256M
 NoNewPrivileges=yes

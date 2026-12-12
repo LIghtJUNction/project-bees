@@ -195,7 +195,7 @@ def test(root):
 
     log = root / "daemon.log"
     with log.open("w") as output, subprocess.Popen(
-        [*args, "--interval", "1"], stdout=output, stderr=subprocess.STDOUT
+        [*args, "--interval", "1", "--psi-limit", "0"], stdout=output, stderr=subprocess.STDOUT
     ) as daemon:
         try:
             wait_for(lambda: "hashed_files=0" in log.read_text(), daemon, log)
@@ -334,7 +334,7 @@ def discover(scan, state, *, env=None, priority_roots=()):
 
 def test_coalesced_ranges(root):
     scan, state, (a, b) = make_repositories(root, "coalesced")
-    content = os.urandom(2 * 1024 * 1024 + 22133)
+    content = os.urandom(8 * 1024 * 1024 + 22133)
     source = put(a / "common", content)
     dest = put(b / "common", content)
     report = run_once(scan, state, len(content))
@@ -423,7 +423,9 @@ def test_shifted_and_sparse_ranges(root):
 
 def test_coalesced_hash_collision(root):
     scan, state, (a, b) = make_repositories(root, "hash-collision")
-    x, y, q, z = (os.urandom(CHUNK_SIZE) for _ in range(4))
+    x = os.urandom(7 * CHUNK_SIZE)
+    q = os.urandom(len(x))
+    y, z = (os.urandom(CHUNK_SIZE) for _ in range(2))
     source = put(a / "source", x + y)
     dest = put(b / "dest", q + z)
     run_once(scan, state, 0)
@@ -431,26 +433,26 @@ def test_coalesced_hash_collision(root):
     with sqlite3.connect(state / "index.sqlite3") as db:
         target_hash = db.execute(
             "SELECT c.hash FROM chunks c JOIN files f ON f.id=c.file WHERE f.path=? AND c.start=?",
-            (os.fsencode(dest), CHUNK_SIZE),
+            (os.fsencode(dest), len(x)),
         ).fetchone()[0]
         changed = db.execute(
             "UPDATE chunks SET hash=? WHERE file=(SELECT id FROM files WHERE path=?) AND start=?",
-            (target_hash, os.fsencode(source), CHUNK_SIZE),
+            (target_hash, os.fsencode(source), len(x)),
         ).rowcount
         assert changed == 1
     put(dest, x + z)
     assert (source.stat().st_mtime_ns, source.stat().st_ctime_ns) == (
         source_stamp.st_mtime_ns, source_stamp.st_ctime_ns,
     )
-    report = run_once(scan, state, CHUNK_SIZE)
+    report = run_once(scan, state, len(x))
     assert source.read_bytes() == x + y
     assert dest.read_bytes() == x + z
-    assert shared_range(source, 0, dest, 0, CHUNK_SIZE), report
-    assert not shared_range(source, CHUNK_SIZE, dest, CHUNK_SIZE, CHUNK_SIZE), report
+    assert shared_range(source, 0, dest, 0, len(x)), report
+    assert not shared_range(source, len(x), dest, len(x), CHUNK_SIZE), report
     assert report["activity"]["hashedFiles"] == 1, report
     assert report["activity"]["rejectedRanges"] > 0, report
-    assert report["rangeCount"] == 1, report
-    print("Passed collision rejection and single-chunk fallback after a failed merged range")
+    assert report["rangeCount"] == 3, report
+    print("Passed collision rejection and chunk-aligned prefix recovery after a failed merged range")
 
 
 def test_first_source_cache_fallback(root):
@@ -1598,6 +1600,136 @@ def test_user_application_scopes(root):
     print("Passed direct user executable scopes, application ownership, links, state exclusion, and explicit-root bounds")
 
 
+def test_interrupted_hash_resume(root):
+    scan = root / "interrupt"
+    repo = scan / "repo"
+    repo.mkdir(parents=True)
+    (repo / "README.md").touch()
+    state = root / "interrupt-state"
+    data = os.urandom(32 * CHUNK_SIZE)
+    path = put(repo / "large", data)
+    args = [BINARY, "--state-dir", state, "--root", scan]
+    def command(flag):
+        return subprocess.check_output([BINARY, "--state-dir", state, flag], text=True, timeout=4)
+    def incomplete():
+        if not (state / "index.sqlite3").exists():
+            return False
+        try:
+            with sqlite3.connect(state / "index.sqlite3", timeout=0.2) as db:
+                return db.execute("SELECT count(*) FROM chunks").fetchone()[0] > 0
+        except sqlite3.OperationalError:
+            return False
+    log = root / "interruption.log"
+    with log.open("w") as stream, subprocess.Popen(
+        [*args, "--once", "--psi-limit", "0", "--max-scan-ops", "4"],
+        stdout=stream, stderr=subprocess.STDOUT,
+    ) as daemon:
+        try:
+            wait_for(incomplete, daemon, log)
+            command("--pause")
+            wait_for(lambda: "requested=1 paused=1" in command("--status"), daemon, log)
+            with sqlite3.connect(state / "index.sqlite3", timeout=1) as db:
+                db.execute("BEGIN IMMEDIATE")
+                assert db.execute("SELECT cnsec FROM files WHERE path=?", (os.fsencode(path),)).fetchone() == (-1,)
+                assert 0 < db.execute("SELECT count(*) FROM chunks").fetchone()[0] < 32
+                db.rollback()
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+                daemon.wait(timeout=5)
+    assert "running=0 requested=0" in command("--resume")
+    subprocess.run([*args, "--once"], check=True, capture_output=True, timeout=20)
+    with sqlite3.connect(state / "index.sqlite3") as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT count(*) FROM chunks").fetchone() == (32,)
+        assert db.execute("SELECT cnsec FROM files WHERE path=?", (os.fsencode(path),)).fetchone() == (path.stat().st_ctime_ns % 1_000_000_000,)
+    assert path.read_bytes() == data
+    print("Passed interrupted hash recovery and unlocked pause during rate limiting")
+
+
+def test_io_pacing_and_summary(root):
+    scan = root / "pacing"
+    state = root / "pacing-state"
+    template = root / "empty-template"
+    a = scan / "repo-a"
+    b = scan / "repo-b"
+    git("init", "-q", f"--template={template}", a)
+    git("init", "-q", f"--template={template}", b)
+    content = os.urandom(2 * CHUNK_SIZE)
+    a_file = put(a / "blob.bin", content)
+    b_file = put(b / "blob.bin", content)
+
+    for bad_args in (
+        ["--psi-limit", "-1"],
+        ["--psi-limit", "101"],
+        ["--max-dedup-ops", "-5"],
+        ["--max-scan-ops", "100001"],
+        ["--stats", "--summary"],
+    ):
+        failed = subprocess.run([BINARY, *bad_args], capture_output=True, text=True)
+        assert failed.returncode != 0, (bad_args, failed.stdout, failed.stderr)
+
+    run = subprocess.run(
+        [
+            BINARY, "--root", scan, "--state-dir", state,
+            "--max-dedup-ops", "20", "--max-scan-ops", "200", "--psi-limit", "100", "--once",
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    assert "max_dedup_ops=20" in run.stdout, run.stdout
+    assert "max_scan_ops=200" in run.stdout, run.stdout
+    assert "io_backoff_s=" in run.stdout, run.stdout
+    assert shared_range(a_file, 0, b_file, 0, len(content))
+
+    report = json.loads((state / "stats.json").read_text())
+    assert report["totalBytes"] == len(content), report
+    assert isinstance(report["activity"]["ioBackoffSeconds"], int), report["activity"]
+    assert report["activity"]["ioBackoffSeconds"] >= 0, report["activity"]
+
+    summary = subprocess.check_output([BINARY, "--state-dir", state, "--summary"], text=True)
+    assert "Project Bees Summary" in summary, summary
+    assert "256.0 KiB" in summary, summary
+    assert "Top scopes:" in summary, summary
+    assert "Top scope pairs:" in summary, summary
+    assert "Recent sharing events:" in summary, summary
+    assert "repo-a" in summary and "repo-b" in summary, summary
+    print("Passed I/O pacing options, ioBackoffSeconds reporting, and human-readable --summary")
+
+
+def test_nested_priority_skip(root):
+    home = root / "nested-priority-skip-home"
+    home.mkdir()
+    state = root / "nested-priority-skip-state"
+    env = managed_environment(home)
+    uv_cache = home / ".cache" / "uv"
+    other_cache = home / ".cache" / "other-tool"
+    (uv_cache / "pkg").mkdir(parents=True)
+    other_cache.mkdir(parents=True)
+    content = os.urandom(CHUNK_SIZE)
+    uv_file = put(uv_cache / "pkg" / "wheel.bin", content)
+    other_file = put(other_cache / "blob.bin", content)
+
+    lines = []
+    report = run_once(
+        home, state, CHUNK_SIZE, env=env,
+        priority_roots=(uv_cache, home / ".cache"), output=lines,
+    )
+    assert shared_range(uv_file, 0, other_file, 0, CHUNK_SIZE), report
+    # The parent priority scan (~/.cache) must skip already-scanned child priority root (~/.cache/uv),
+    # so only the 1 new file in other-tool is hashed during the second priority pass.
+    uv_idx = lines.index(f"priority scan root={uv_cache}")
+    cache_idx = lines.index(f"priority scan root={home / '.cache'}")
+    assert uv_idx < cache_idx, lines
+    cache_scan_line = next(line for line in lines[cache_idx:] if line.startswith("scan "))
+    assert "hashed_files=1 " in cache_scan_line, (cache_scan_line, lines)
+    # Full scan still keeps both files indexed.
+    with sqlite3.connect(state / "index.sqlite3") as db:
+        assert {row[0] for row in db.execute("SELECT path FROM files")} == {
+            os.fsencode(uv_file), os.fsencode(other_file),
+        }
+    print("Passed nested priority root deduplication without redundant re-traversal")
+
+
 if __name__ == "__main__":
     test_parent = Path(os.environ.get("PROJECT_BEES_TEST_DIR", BINARY.parents[1])).resolve()
     fstype = subprocess.check_output(["stat", "-f", "-c", "%T", test_parent], text=True).strip()
@@ -1631,3 +1763,6 @@ if __name__ == "__main__":
         test_managed_environment_roots(Path(directory))
         test_managed_priority_migration(Path(directory))
         test_user_application_scopes(Path(directory))
+        test_io_pacing_and_summary(Path(directory))
+        test_interrupted_hash_resume(Path(directory))
+        test_nested_priority_skip(Path(directory))

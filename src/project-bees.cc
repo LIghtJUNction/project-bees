@@ -8,14 +8,17 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <fts.h>
+#include <functional>
 #include <getopt.h>
+#include <iomanip>
 #include <iostream>
 #include <linux/btrfs.h>
 #include <linux/magic.h>
@@ -25,6 +28,7 @@
 #include <optional>
 #include <set>
 #include <sqlite3.h>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <sys/file.h>
@@ -41,9 +45,8 @@ using Integer = sqlite3_int64;
 namespace fs = std::filesystem;
 
 constexpr size_t chunk_size = 128 * 1024;
-constexpr Integer max_dedup_size = 1024 * 1024;
+constexpr Integer max_dedup_size = 4 * 1024 * 1024;
 volatile sig_atomic_t stopping = 0;
-std::function<void()> walk_checkpoint;
 
 void stop(int)
 {
@@ -56,6 +59,202 @@ void control_marker(const string &path)
 	if (!fd) throw std::system_error(errno, std::generic_category(), "write scan control");
 	crucible::write_or_die(fd, "paused\n");
 }
+struct IoBudget {
+	unsigned max_scan_ops = 0;
+	unsigned max_dedup_ops = 0;
+	double psi_limit = 0.0;
+};
+
+class IoPacer {
+	using Clock = std::chrono::steady_clock;
+
+	struct Bucket {
+		unsigned rate = 0;
+		double burst = 1.0;
+		double tokens = 1.0;
+		Clock::time_point last = Clock::now();
+
+		Bucket() = default;
+		Bucket(unsigned ops_per_sec, double max_burst)
+			: rate(ops_per_sec), burst(max_burst), tokens(max_burst), last(Clock::now()) {}
+
+		std::chrono::milliseconds take()
+		{
+			if (!rate) {
+				return std::chrono::milliseconds(0);
+			}
+			const auto now = Clock::now();
+			const double elapsed = std::chrono::duration<double>(now - last).count();
+			last = now;
+			tokens = std::min(burst, tokens + elapsed * static_cast<double>(rate));
+			if (tokens >= 1.0) {
+				tokens -= 1.0;
+				return std::chrono::milliseconds(0);
+			}
+			const double need = (1.0 - tokens) / static_cast<double>(rate);
+			// Reserve this operation before sleeping; otherwise the next
+			// caller can spend the same replenished token a second time.
+			tokens -= 1.0;
+			return std::chrono::milliseconds(std::max<long>(1, static_cast<long>(std::ceil(need * 1000.0))));
+		}
+	};
+
+	struct PsiSample {
+		double some_avg10 = 0.0;
+		double full_avg10 = 0.0;
+		uint64_t some_total = 0;
+		uint64_t full_total = 0;
+		bool valid = false;
+	};
+
+	IoBudget budget;
+	Bucket scan_bucket;
+	Bucket dedup_bucket;
+	bool psi_available = true;
+	bool have_prev_psi = false;
+	PsiSample prev_psi {};
+	Clock::time_point last_psi_check {};
+	double last_pressure = 0.0;
+	uint64_t backoff_ms = 0;
+
+	static bool parse_psi_line(std::string_view line, double &avg10, uint64_t &total)
+	{
+		const auto avg_pos = line.find("avg10=");
+		const auto total_pos = line.find("total=");
+		if (avg_pos == line.npos || total_pos == line.npos) {
+			return false;
+		}
+		char *end = nullptr;
+		const string avg_str(line.substr(avg_pos + 6));
+		const double parsed_avg = std::strtod(avg_str.c_str(), &end);
+		if (end == avg_str.c_str()) {
+			return false;
+		}
+		const string total_str(line.substr(total_pos + 6));
+		const unsigned long long parsed_total = std::strtoull(total_str.c_str(), &end, 10);
+		if (end == total_str.c_str()) {
+			return false;
+		}
+		avg10 = parsed_avg;
+		total = parsed_total;
+		return true;
+	}
+
+	PsiSample read_io_psi()
+	{
+		PsiSample sample;
+		std::ifstream file("/proc/pressure/io");
+		if (!file) {
+			psi_available = false;
+			return sample;
+		}
+		string line;
+		bool have_some = false, have_full = false;
+		while (std::getline(file, line)) {
+			if (line.compare(0, 5, "some ") == 0) {
+				have_some = parse_psi_line(line, sample.some_avg10, sample.some_total);
+			} else if (line.compare(0, 5, "full ") == 0) {
+				have_full = parse_psi_line(line, sample.full_avg10, sample.full_total);
+			}
+		}
+		sample.valid = have_some && have_full;
+		return sample;
+	}
+
+	double current_pressure()
+	{
+		if (budget.psi_limit <= 0.0 || !psi_available) {
+			return 0.0;
+		}
+		const auto now = Clock::now();
+		if (have_prev_psi && now - last_psi_check < std::chrono::milliseconds(200)) {
+			return last_pressure;
+		}
+		const auto sample = read_io_psi();
+		if (!sample.valid) {
+			return 0.0;
+		}
+		double pressure = std::max(sample.full_avg10, sample.some_avg10 * 0.5);
+		if (have_prev_psi) {
+			const auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_psi_check).count();
+			if (wall_us > 0) {
+				if (sample.full_total >= prev_psi.full_total) {
+					const double full_instant = 100.0 * static_cast<double>(sample.full_total - prev_psi.full_total) /
+						static_cast<double>(wall_us);
+					pressure = std::max(pressure, full_instant);
+				}
+				if (sample.some_total >= prev_psi.some_total) {
+					const double some_instant = 100.0 * static_cast<double>(sample.some_total - prev_psi.some_total) /
+						static_cast<double>(wall_us);
+					pressure = std::max(pressure, some_instant * 0.5);
+				}
+			}
+		}
+		prev_psi = sample;
+		have_prev_psi = true;
+		last_psi_check = now;
+		last_pressure = pressure;
+		return pressure;
+	}
+
+	void sleep_interruptible(std::chrono::milliseconds duration, const std::function<void()> &on_sleep)
+	{
+		if (duration.count() <= 0 || stopping) {
+			return;
+		}
+		if (on_sleep && duration >= std::chrono::milliseconds(50)) {
+			on_sleep();
+		}
+		const auto end = Clock::now() + duration;
+		while (!stopping) {
+			const auto now = Clock::now();
+			if (now >= end) {
+				break;
+			}
+			const auto step = std::min(std::chrono::milliseconds(25),
+				std::chrono::duration_cast<std::chrono::milliseconds>(end - now));
+			std::this_thread::sleep_for(step.count() > 0 ? step : std::chrono::milliseconds(1));
+		}
+	}
+
+	void pace(Bucket &bucket, const std::function<void()> &on_sleep)
+	{
+		if (stopping) {
+			return;
+		}
+		// Pressure is a gate, not merely a fixed delay. Use hysteresis
+		// to avoid repeatedly waking as PSI oscillates at the threshold.
+		if (budget.psi_limit > 0.0 && current_pressure() >= budget.psi_limit) {
+			const auto begin = Clock::now();
+			do {
+				sleep_interruptible(std::chrono::milliseconds(250), on_sleep);
+			} while (!stopping && current_pressure() >= budget.psi_limit * 0.7);
+			backoff_ms += static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count());
+		}
+		if (!stopping) {
+			sleep_interruptible(bucket.take(), on_sleep);
+		}
+	}
+
+public:
+	explicit IoPacer(IoBudget cfg = {})
+		: budget(cfg),
+		  scan_bucket(cfg.max_scan_ops, cfg.max_scan_ops ? std::min(16.0, static_cast<double>(cfg.max_scan_ops)) : 1.0),
+		  dedup_bucket(cfg.max_dedup_ops, cfg.max_dedup_ops ? std::min(2.0, static_cast<double>(cfg.max_dedup_ops)) : 1.0)
+	{}
+
+	bool enabled() const
+	{
+		return budget.max_scan_ops > 0 || budget.max_dedup_ops > 0 || budget.psi_limit > 0.0;
+	}
+
+	void reset_stats() { backoff_ms = 0; }
+	Integer backoff_seconds() const { return static_cast<Integer>(backoff_ms / 1000); }
+
+	void pace_scan(const std::function<void()> &on_sleep = {}) { pace(scan_bucket, on_sleep); }
+	void pace_dedup(const std::function<void()> &on_sleep = {}) { pace(dedup_bucket, on_sleep); }
+};
 
 Fd open_path(const string &path, int flags, int dir = AT_FDCWD)
 {
@@ -84,11 +283,15 @@ bool git_repository(int fd)
 	if (git_directory(fd)) {
 		return true;
 	}
-	if (is_entry(fd, ".git", S_IFDIR)) {
+	struct stat st {};
+	if (fstatat(fd, ".git", &st, AT_SYMLINK_NOFOLLOW) != 0) {
+		return false;
+	}
+	if (S_ISDIR(st.st_mode)) {
 		Fd metadata = open_path(".git", O_RDONLY | O_DIRECTORY, fd);
 		return git_directory(metadata);
 	}
-	if (!is_entry(fd, ".git", S_IFREG)) {
+	if (!S_ISREG(st.st_mode)) {
 		return false;
 	}
 
@@ -705,6 +908,8 @@ bool readable_scope_directory(int fd, struct stat &st)
 struct DirectoryNames {
 	std::map<string, string, std::less<>> originals;
 	string readme;
+	bool has_git = false;
+	bool has_head = false;
 };
 
 string qualified_backup_original(int dir, const string &path, const char *name,
@@ -754,7 +959,13 @@ string qualified_backup_original(int dir, const string &path, const char *name,
 void directory_name(DirectoryNames &names, int dir, const string &path, const char *name,
 	const string &state, const Mounts &mounts)
 {
-	if (ascii_equal(name, "README.md") && is_entry(dir, name, S_IFREG)) {
+	const std::string_view entry(name);
+	if (entry == ".git") {
+		names.has_git = true;
+	} else if (entry == "HEAD") {
+		names.has_head = true;
+	}
+	if (ascii_equal(entry, "README.md") && is_entry(dir, name, S_IFREG)) {
 		names.readme = name;
 	}
 	const auto original = qualified_backup_original(dir, path, name, state, mounts);
@@ -819,7 +1030,7 @@ std::shared_ptr<Repository> make_scope(const string &path, int fd, const struct 
 }
 
 void select_scope(const string &path, int dir, const struct stat &st, const ScanPolicy &policy, WalkScope &scope,
-	const string &original = {}, const string *readme = nullptr)
+	const string &original = {}, const DirectoryNames *children = nullptr)
 {
 	const auto name = std::string_view(path).substr(path.find_last_of('/') + 1);
 	const bool backup = backup_name(name);
@@ -830,9 +1041,11 @@ void select_scope(const string &path, int dir, const struct stat &st, const Scan
 		return;
 	}
 	const auto managed = policy.managed_scope(path);
-	const bool git = !scope.metadata && git_repository(dir);
+	const bool maybe_git = !children || children->has_git || children->has_head;
+	const bool git = !scope.metadata && maybe_git && git_repository(dir);
 	// A README describing a known cache/application container must not collapse
 	// its application scopes. Explicit project priorities retain normal markers.
+	const auto *readme = children ? &children->readme : nullptr;
 	const bool artifact = managed == ManagedScope::none && !git && !backup && (!scope.repo || scope.storage) &&
 		policy.artifact_scope(path, dir, st, readme);
 	const bool storage = managed == ManagedScope::none && !git && !backup && !artifact && (!scope.repo || scope.storage) &&
@@ -888,7 +1101,9 @@ bool inherit_scope(const string &root, const string &state, const ScanPolicy &po
 
 template <class VisitRepository, class VisitFile>
 void walk(const std::vector<string> &requested, const string &state, const ScanPolicy &policy,
-	VisitRepository found, VisitFile file, const std::vector<string> *complete_roots = nullptr)
+	VisitRepository found, VisitFile file, const std::vector<string> *complete_roots = nullptr,
+	const std::set<string> *skip_roots = nullptr, const std::function<void()> &pace_dir = {},
+	const std::function<void()> &walk_checkpoint = {})
 {
 	const auto mounts = read_mounts();
 	auto roots = traversal_roots(requested, mounts);
@@ -911,6 +1126,7 @@ void walk(const std::vector<string> &requested, const string &state, const ScanP
 		}
 		std::vector<WalkScope> scopes;
 		std::vector<DirectoryNames> names;
+		unsigned dir_step = 0;
 		while (!stopping) {
 			if (walk_checkpoint) walk_checkpoint();
 			if (stopping) break;
@@ -929,9 +1145,16 @@ void walk(const std::vector<string> &requested, const string &state, const ScanP
 				const string path = entry->fts_path;
 				auto scope = level ? scopes.back() : initial;
 				const bool boundary = level && mounts.count(path);
-				if (boundary || within(path, state)) {
+				const bool skipped = level && skip_roots && skip_roots->count(path);
+				if (boundary || skipped || within(path, state)) {
 					fts_set(tree.get(), entry, FTS_SKIP);
 					continue;
+				}
+				if (pace_dir && (++dir_step & 7) == 0) {
+					pace_dir();
+					if (stopping) {
+						break;
+					}
 				}
 
 				const Fd dir = open_path(path, O_RDONLY | O_DIRECTORY);
@@ -960,7 +1183,7 @@ void walk(const std::vector<string> &requested, const string &state, const ScanP
 				for (; child && !stopping; child = child->fts_link) {
 					directory_name(children, dir, path, child->fts_name, state, mounts);
 				}
-				select_scope(path, dir, st, policy, scope, original, &children.readme);
+				select_scope(path, dir, st, policy, scope, original, &children);
 				if (scope.repo && (scope.repo != previous || !level)) {
 					policy.observe_scope(scope.repo->path);
 					found(*scope.repo);
@@ -1372,11 +1595,12 @@ struct Activity {
 	Integer phase_started_at = unix_time();
 	Integer repositories = 0, scanned_files = 0, hashed_files = 0, indexed_chunks = 0;
 	Integer processed_files = 0, matched_ranges = 0, already_shared_ranges = 0, rejected_ranges = 0;
+	Integer io_backoff_seconds = 0;
 	Integer next_scan_at = 0;
 };
 
 // Publish a complete snapshot so readers can open it during any index transaction.
-void publish_stats(sqlite3 *sql, const string &state, const Activity &activity,
+size_t publish_stats(sqlite3 *sql, const string &state, const Activity &activity,
 	const std::vector<DedupEvent> &events)
 {
 	// SQLite handles JSON escaping, including paths with quotes or newlines.
@@ -1416,7 +1640,7 @@ void publish_stats(sqlite3 *sql, const string &state, const Activity &activity,
 				'phase', CAST(? AS TEXT), 'phaseStartedAt', ?,
 				'repositories', ?, 'scannedFiles', ?, 'hashedFiles', ?, 'indexedChunks', ?,
 				'processedFiles', ?, 'matchedRanges', ?, 'alreadySharedRanges', ?,
-				'rejectedRanges', ?, 'nextScanAt', ?,
+				'rejectedRanges', ?, 'ioBackoffSeconds', ?, 'nextScanAt', ?,
 				'scanKind', CAST(? AS TEXT), 'scanRoot', CAST(? AS TEXT)),
 			'recentEvents', json(CAST(? AS TEXT)),
 			'projects', json((SELECT json_group_array(json_object(
@@ -1430,8 +1654,9 @@ void publish_stats(sqlite3 *sql, const string &state, const Activity &activity,
 		.bind(5, activity.hashed_files).bind(6, activity.indexed_chunks)
 		.bind(7, activity.processed_files).bind(8, activity.matched_ranges)
 		.bind(9, activity.already_shared_ranges).bind(10, activity.rejected_ranges)
-		.bind(11, activity.next_scan_at).bind(12, activity.scan_kind).bind(13, activity.scan_root)
-		.bind(14, recent).next();
+		.bind(11, activity.io_backoff_seconds)
+		.bind(12, activity.next_scan_at).bind(13, activity.scan_kind).bind(14, activity.scan_root)
+		.bind(15, recent).next();
 	auto data = json_utf8(snapshot.bytes(0));
 	data.push_back('\n');
 	string temp = state + "/.stats.XXXXXX";
@@ -1446,6 +1671,15 @@ void publish_stats(sqlite3 *sql, const string &state, const Activity &activity,
 		unlink(temp.c_str());
 		throw;
 	}
+	return data.size();
+}
+
+// Limit periodic full-snapshot writes to about 256 KiB/s where possible.
+// Phase changes and the last report of each pass always publish immediately.
+constexpr std::chrono::seconds report_interval(size_t bytes)
+{
+	constexpr size_t rate = 256 * 1024;
+	return std::chrono::seconds(std::clamp<size_t>(bytes / rate + (bytes % rate != 0), 10, 60));
 }
 
 class Index {
@@ -1453,7 +1687,9 @@ class Index {
 	std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db {nullptr, sqlite3_close};
 	const string state;
 	const ScanPolicy &policy;
+	IoPacer &pacer;
 	Activity activity;
+	std::chrono::seconds report_period{10};
 	bool auto_pause, auto_pause_io;
 	PressurePause pressure, io_pressure;
 	const string psi_path, io_psi_path;
@@ -1462,7 +1698,11 @@ class Index {
 
 	void exec(const char *sql) { check(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr), db.get()); }
 
-	void publish() { publish_stats(db.get(), state, activity, recent_events); }
+	void publish()
+	{
+		activity.io_backoff_seconds = pacer.backoff_seconds();
+		report_period = report_interval(publish_stats(db.get(), state, activity, recent_events));
+	}
 
 	void phase(const string &name, long delay = 0)
 	{
@@ -1473,9 +1713,9 @@ class Index {
 	}
 
 public:
-	Index(const string &directory, const ScanPolicy &scan_policy, bool automatic = false, string psi = "/proc/pressure/memory",
+	Index(const string &directory, const ScanPolicy &scan_policy, IoPacer &io_pacer, bool automatic = false, string psi = "/proc/pressure/memory",
 		bool automatic_io = false, string io_psi = "/proc/pressure/io")
-		: state(directory), policy(scan_policy), auto_pause(automatic), auto_pause_io(automatic_io),
+		: state(directory), policy(scan_policy), pacer(io_pacer), auto_pause(automatic), auto_pause_io(automatic_io),
 		  psi_path(std::move(psi)), io_psi_path(std::move(io_psi))
 	{
 		lock = open((state + "/lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
@@ -1532,9 +1772,10 @@ public:
 	}
 
 	void scan(const std::vector<string> &roots, bool complete = true,
-		const std::vector<string> *complete_roots = nullptr)
+		const std::vector<string> *complete_roots = nullptr, const std::set<string> *skip_roots = nullptr)
 	{
 		policy.begin_scan();
+		pacer.reset_stats();
 		activity = Activity {};
 		activity.scan_kind = complete ? "full" : "priority";
 		activity.scan_root = !complete && roots.size() == 1 ? roots.front() : "";
@@ -1553,6 +1794,7 @@ public:
 		Statement touch(sql, "INSERT OR IGNORE INTO scan_seen VALUES (?)");
 		Statement change_owner(sql, "UPDATE files SET root=?,repo=?,pending=1 WHERE id=?");
 		Statement remove(sql, "DELETE FROM files WHERE path=?");
+		Statement finish_hash(sql, "UPDATE files SET cnsec=? WHERE id=?");
 		Statement add(sql, "INSERT INTO files(path,root,repo,fsid,seen,pending,device,inode,size,msec,mnsec,csec,cnsec)"
 			" VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?)");
 		Statement add_chunk(sql, "INSERT INTO chunks VALUES (?,?,?,?)");
@@ -1562,24 +1804,50 @@ public:
 		std::array<char, chunk_size> buffer;
 		const std::array<char, chunk_size> zeros {};
 		size_t batch = 0;
-		auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		unsigned unchanged_batch = 0;
+		bool in_tx = false;
+		auto ensure_tx = [&]() {
+			if (!in_tx) {
+				exec("BEGIN");
+				in_tx = true;
+			}
+		};
+		auto release_tx = [&]() {
+			if (in_tx) {
+				exec("COMMIT");
+				in_tx = false;
+				batch = 0;
+			}
+		};
+		auto yield_for_control = [&] {
+			release_tx();
+			checkpoint();
+		};
+		auto poll_control = [&] {
+			if (std::chrono::steady_clock::now() >= next_control) yield_for_control();
+		};
+		auto next_report = std::chrono::steady_clock::now() + report_period;
 		auto report_scan = [&]() {
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= next_report) {
+				release_tx();
 				publish();
 				std::cout << "scanning repositories=" << activity.repositories
 					<< " scanned_files=" << activity.scanned_files
 					<< " hashed_files=" << activity.hashed_files
-					<< " indexed_chunks=" << activity.indexed_chunks << std::endl;
-				next_report = now + std::chrono::seconds(10);
+					<< " indexed_chunks=" << activity.indexed_chunks
+					<< " io_backoff_s=" << activity.io_backoff_seconds << std::endl;
+				next_report = std::chrono::steady_clock::now() + report_period;
 			}
 		};
-		exec("BEGIN");
-		walk_checkpoint = [&] {
-			if (std::chrono::steady_clock::now() < next_control) return;
-			exec("COMMIT"); checkpoint(); exec("BEGIN");
+		auto pace_scan = [&]() {
+			poll_control();
+			pacer.pace_scan(yield_for_control);
+			report_scan();
 		};
+		ensure_tx();
 		walk(roots, state, policy, [&](const Repository &repo) {
+			ensure_tx();
 			add_repo.bind(1, repo.path).bind(2, round).run();
 			++activity.repositories;
 		},
@@ -1587,12 +1855,14 @@ public:
 			if (st.st_nlink != 1 || !st.st_blocks || st.st_size < static_cast<off_t>(repo.sector_size)) {
 				return;
 			}
+			if (stopping) {
+				return;
+			}
+			ensure_tx();
 			++activity.scanned_files;
-			if (++batch == 512) {
-				exec("COMMIT");
-				batch = 0;
-				report_scan();
-				exec("BEGIN");
+			if (++batch == 128) {
+				release_tx();
+				ensure_tx();
 			}
 			const Stamp stamp(st);
 			existing.bind(1, path);
@@ -1607,9 +1877,20 @@ public:
 			}
 			existing.reset();
 			if (unchanged) {
+				// Metadata-only visits reuse the committed hash. Pace them in
+				// small batches instead of charging one content-read slot each.
+				if (++unchanged_batch == 8) {
+					unchanged_batch = 0;
+					pace_scan();
+				}
 				return;
 			}
 
+			pace_scan();
+			if (stopping) {
+				return;
+			}
+			ensure_tx();
 			Fd fd = open_path(path, O_RDONLY);
 			if (!current(fd, stamp)) {
 				return;
@@ -1625,44 +1906,68 @@ public:
 			remove.bind(1, path).run();
 			add.bind(1, path).bind(2, repo.path).bind(3, repo.key).bind(4, repo.fsid).bind(5, round);
 			stamp.bind(add, 6);
-			add.run();
+			// A rate-limit wait or pause can commit part of a large file. A
+			// negative nanosecond stamp forces a rescan after an abrupt exit.
+			add.bind(12, -1).run();
 			const auto id = sqlite3_last_insert_rowid(sql);
 			bool complete = true;
+			off_t advise_from = 0;
+			off_t data_end = 0;
+			unsigned hashed_in_file = 0;
 			for (off_t offset = 0; offset < st.st_size;) {
-				// SEEK_DATA avoids reading large sparse holes. Align back to the
-				// chunk boundary so a partially populated chunk is indexed too.
-				const auto data = lseek(fd, offset, SEEK_DATA);
-				if (data < 0 && errno == ENXIO) {
-					break;
-				}
-				if (data > offset) {
-					offset = data - data % chunk_size;
+				if (offset >= data_end) {
+					// Discover each data run once. Round the start down so a
+					// chunk containing both data and a hole keeps its old hash.
+					const auto data = lseek(fd, offset, SEEK_DATA);
+					if (data < 0 && errno == ENXIO) {
+						break;
+					}
+					if (data >= offset && data < st.st_size) {
+						if (data == offset && st.st_size - offset > static_cast<off_t>(chunk_size)) {
+							data_end = lseek(fd, data, SEEK_HOLE);
+						}
+						offset = data - data % chunk_size;
+					}
 				}
 				const auto len = std::min<off_t>(chunk_size, st.st_size - offset);
 				if (len < static_cast<off_t>(repo.sector_size)) {
 					break;
 				}
+				// Charge every 128 KiB read, not just every sixteen chunks.
+				pace_scan();
 				if (stopping || pread(fd, buffer.data(), len, offset) != len) {
 					complete = false;
 					break;
 				}
 				if (std::memcmp(buffer.data(), zeros.data(), len)) {
+					ensure_tx();
 					const auto hash = CityHash64(buffer.data(), len);
 					add_chunk.bind(1, id).bind(2, offset).bind(3, len).bind(4, hash).run();
 					++activity.indexed_chunks;
 				}
 				offset += len;
+				if ((++hashed_in_file & 15) == 0) {
+					// Release hashed pages incrementally and check I/O pressure so
+					// multi-hundred-MiB files never saturate RAM or block desktop I/O.
+					(void)posix_fadvise(fd, advise_from, offset - advise_from, POSIX_FADV_DONTNEED);
+					advise_from = offset;
+				}
 				report_scan();
 			}
+			// Release remaining scanned file pages so background hashing does not evict
+			// interactive desktop binaries, fonts, or shell configs from RAM.
+			(void)posix_fadvise(fd, advise_from, 0, POSIX_FADV_DONTNEED);
+			ensure_tx();
 			if (!complete || !current(fd, stamp)) {
 				remove.bind(1, path).run();
 			} else {
+				finish_hash.bind(1, stamp.values.back()).bind(2, id).run();
 				touch.bind(1, id).run();
 				++activity.hashed_files;
 			}
-		}, complete_roots);
-		walk_checkpoint = {};
+		}, complete_roots, skip_roots, pace_scan, poll_control);
 		// An interrupted walk has an incomplete membership set and must not prune.
+		ensure_tx();
 		if (complete && !stopping) {
 			Statement prune(sql, "DELETE FROM files WHERE id IN ("
 				" SELECT id FROM files INDEXED BY files_pending"
@@ -1671,10 +1976,12 @@ public:
 			Statement prune_repositories(sql, "DELETE FROM repositories WHERE seen<>?");
 			prune_repositories.bind(1, round).run();
 		}
-		exec("COMMIT");
+		release_tx();
 		publish();
 		std::cout << "scan repositories=" << activity.repositories << " hashed_files=" << activity.hashed_files
-			<< " indexed_chunks=" << activity.indexed_chunks << (stopping ? " interrupted" : "") << std::endl;
+			<< " indexed_chunks=" << activity.indexed_chunks
+			<< " io_backoff_s=" << activity.io_backoff_seconds
+			<< (stopping ? " interrupted" : "") << std::endl;
 	}
 
 	void dedup(bool partial = false)
@@ -1745,8 +2052,29 @@ public:
 		uint64_t bytes = 0, shared = 0;
 		int last_error = 0;
 		unsigned batch = 0;
-		auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-		exec("BEGIN");
+		bool in_tx = false;
+		auto ensure_tx = [&]() {
+			if (!in_tx) {
+				exec("BEGIN");
+				in_tx = true;
+			}
+		};
+		auto release_tx = [&]() {
+			if (in_tx) {
+				exec("COMMIT");
+				in_tx = false;
+				batch = 0;
+			}
+		};
+		auto yield_for_control = [&] {
+			release_tx();
+			checkpoint();
+		};
+		auto poll_control = [&] {
+			if (std::chrono::steady_clock::now() >= next_control) yield_for_control();
+		};
+		auto next_report = std::chrono::steady_clock::now() + report_period;
+		ensure_tx();
 		while (!stopping && pending.bind(1, id).next()) {
 			id = pending.number(0);
 			const auto root = pending.bytes(2);
@@ -1763,6 +2091,8 @@ public:
 				Integer source_id = 0;
 				Integer completed_until = 0;
 				while (!stopping && chunks.next()) {
+					poll_control();
+					if (stopping) break;
 					const auto offset = chunks.number(0);
 					const auto length = chunks.number(1);
 					if (offset + length <= completed_until) {
@@ -1791,6 +2121,9 @@ public:
 					for (const auto *candidate = first ? &*first : nullptr; !stopping && candidate;
 						candidate = next_candidate()) {
 						if (source_id != candidate->id) {
+							if (static_cast<int>(source) >= 0) {
+								(void)posix_fadvise(source, 0, 0, POSIX_FADV_DONTNEED);
+							}
 							source_id = candidate->id;
 							source = open_indexed(candidate->path, candidate->root,
 								candidate->repo, candidate->stamp, policy, state, mounts);
@@ -1815,6 +2148,10 @@ public:
 								requested += consecutive.number(1);
 							}
 							consecutive.reset();
+						}
+						pacer.pace_dedup(yield_for_control);
+						if (stopping) {
+							break;
 						}
 						const auto before = extent_map(dest, offset, requested);
 						const auto dest_mapping = shared_mapping(before, offset, requested);
@@ -1849,8 +2186,16 @@ public:
 							if (requested == length || stopping) {
 								break;
 							}
-							// A stale later chunk must not hide a valid first chunk.
-							requested = length;
+							// A mismatch near the end can leave a large valid prefix.
+							// Keep retries chunk-aligned and fall straight back for other errors.
+							requested = status == BTRFS_SAME_DATA_DIFFERS
+								? std::max(length, (requested / (2 * static_cast<Integer>(chunk_size))) *
+									static_cast<Integer>(chunk_size))
+								: length;
+							pacer.pace_dedup(yield_for_control);
+							if (stopping) {
+								break;
+							}
 						}
 						if (retry) {
 							break;
@@ -1858,6 +2203,7 @@ public:
 						if (status == 0) {
 							const auto added = newly_shared(before, dest, offset, accepted);
 							if (added && current(dest, dest_stamp)) {
+								ensure_tx();
 								record.bind(1, candidate->root).bind(2, root).bind(3, added).run();
 								shared += added;
 								const auto &source_path = candidate->path;
@@ -1885,38 +2231,42 @@ public:
 					}
 				}
 				chunks.reset();
+				if (static_cast<int>(source) >= 0) {
+					(void)posix_fadvise(source, 0, 0, POSIX_FADV_DONTNEED);
+				}
+				(void)posix_fadvise(dest, 0, 0, POSIX_FADV_DONTNEED);
 			}
 			if (!retry && !stopping) {
+				ensure_tx();
 				done.bind(1, id).run();
 			}
 			if (!stopping) {
 				++activity.processed_files;
 			}
-			if (std::chrono::steady_clock::now() >= next_control) {
-				exec("COMMIT"); checkpoint(); exec("BEGIN");
-			}
+			poll_control();
 			const auto now = std::chrono::steady_clock::now();
-			if (++batch == 512 || now >= next_report) {
-				exec("COMMIT");
+			if (++batch == 128 || now >= next_report) {
+				release_tx();
 				if (now >= next_report) {
 					publish();
 					std::cout << "deduplicating processed_files=" << activity.processed_files
 						<< " matched_ranges=" << activity.matched_ranges
 						<< " newly_shared_bytes=" << shared
-						<< " already_shared_ranges=" << activity.already_shared_ranges << std::endl;
-					next_report = now + std::chrono::seconds(10);
+						<< " already_shared_ranges=" << activity.already_shared_ranges
+						<< " io_backoff_s=" << activity.io_backoff_seconds << std::endl;
+					next_report = std::chrono::steady_clock::now() + report_period;
 				}
-				exec("BEGIN");
-				batch = 0;
+				ensure_tx();
 			}
 		}
 		pending.reset();
-		exec("COMMIT");
+		release_tx();
 		publish();
 		std::cout << "dedup ranges=" << activity.matched_ranges << " kernel_bytes=" << bytes
 			<< " newly_shared_bytes=" << shared
 			<< " rejected=" << activity.rejected_ranges << " last_status=" << last_error
 			<< " already_shared_ranges=" << activity.already_shared_ranges
+			<< " io_backoff_s=" << activity.io_backoff_seconds
 			<< (stopping ? " interrupted" : "") << std::endl;
 	}
 
@@ -1938,14 +2288,192 @@ string state_directory()
 	return string(home) + "/.local/state/project-bees";
 }
 
+string format_bytes(Integer bytes)
+{
+	static constexpr const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+	double value = bytes > 0 ? static_cast<double>(bytes) : 0.0;
+	size_t unit = 0;
+	while (value >= 1024.0 && unit + 1 < std::size(units)) {
+		value /= 1024.0;
+		++unit;
+	}
+	std::ostringstream out;
+	if (unit == 0) {
+		out << static_cast<Integer>(value) << ' ' << units[unit];
+	} else {
+		out << std::fixed << std::setprecision(value < 10.0 ? 2 : 1) << value << ' ' << units[unit];
+	}
+	return out.str();
+}
+
+string shorten_home(const string &path)
+{
+	const auto *home = std::getenv("HOME");
+	if (home && *home == '/') {
+		const std::string_view prefix(home);
+		if (path == prefix) {
+			return "~";
+		}
+		if (path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0 && path[prefix.size()] == '/') {
+			return "~" + path.substr(prefix.size());
+		}
+	}
+	return path;
+}
+
+void print_summary(const string &stats_path)
+{
+	std::ifstream report(stats_path);
+	if (!report) {
+		throw std::runtime_error("statistics unavailable; run project-bees to initialize this state directory");
+	}
+	std::ostringstream buffer;
+	buffer << report.rdbuf();
+	const string raw = buffer.str();
+
+	sqlite3 *connection = nullptr;
+	std::unique_ptr<sqlite3, decltype(&sqlite3_close)> mem(nullptr, sqlite3_close);
+	check(sqlite3_open(":memory:", &connection), connection);
+	mem.reset(connection);
+
+	Statement top(mem.get(), R"SQL(
+		SELECT
+			coalesce(json_extract(?1, '$.totalBytes'), 0),
+			coalesce(json_extract(?1, '$.rangeCount'), 0),
+			coalesce(json_extract(?1, '$.updatedAt'), 0),
+			coalesce(json_extract(?1, '$.activity.phase'), 'unknown'),
+			coalesce(json_extract(?1, '$.activity.scanKind'), ''),
+			coalesce(json_extract(?1, '$.activity.scanRoot'), ''),
+			coalesce(json_extract(?1, '$.activity.repositories'), 0),
+			coalesce(json_extract(?1, '$.activity.scannedFiles'), 0),
+			coalesce(json_extract(?1, '$.activity.hashedFiles'), 0),
+			coalesce(json_extract(?1, '$.activity.indexedChunks'), 0),
+			coalesce(json_extract(?1, '$.activity.processedFiles'), 0),
+			coalesce(json_extract(?1, '$.activity.matchedRanges'), 0),
+			coalesce(json_extract(?1, '$.activity.alreadySharedRanges'), 0),
+			coalesce(json_extract(?1, '$.activity.rejectedRanges'), 0),
+			coalesce(json_extract(?1, '$.activity.ioBackoffSeconds'), 0),
+			coalesce(json_extract(?1, '$.activity.nextScanAt'), 0)
+	)SQL");
+	top.bind(1, raw);
+	if (!top.next()) {
+		throw std::runtime_error("cannot parse statistics snapshot");
+	}
+	const auto total_bytes = top.number(0);
+	const auto range_count = top.number(1);
+	const auto phase_name = top.bytes(3);
+	const auto scan_kind = top.bytes(4);
+	const auto scan_root = top.bytes(5);
+	const auto repositories = top.number(6);
+	const auto scanned_files = top.number(7);
+	const auto hashed_files = top.number(8);
+	const auto indexed_chunks = top.number(9);
+	const auto processed_files = top.number(10);
+	const auto matched_ranges = top.number(11);
+	const auto already_shared = top.number(12);
+	const auto rejected_ranges = top.number(13);
+	const auto io_backoff = top.number(14);
+	const auto next_scan_at = top.number(15);
+	top.reset();
+
+	std::cout << "Project Bees Summary\n";
+	std::cout << "  Status:        " << phase_name;
+	if (!scan_kind.empty() && (phase_name == "scanning" || phase_name == "deduplicating")) {
+		std::cout << " (" << scan_kind;
+		if (!scan_root.empty()) {
+			std::cout << ": " << shorten_home(scan_root);
+		}
+		std::cout << ')';
+	} else if (phase_name == "idle" && next_scan_at > 0) {
+		const auto remaining = std::max<Integer>(0, next_scan_at - unix_time());
+		std::cout << " (next scan in " << remaining << "s)";
+	}
+	std::cout << '\n';
+	std::cout << "  Newly shared:  " << format_bytes(total_bytes) << " (" << range_count << " ranges)\n";
+	std::cout << "  Pass activity: scopes=" << repositories
+		<< " scanned=" << scanned_files
+		<< " hashed=" << hashed_files
+		<< " chunks=" << indexed_chunks
+		<< " processed=" << processed_files
+		<< " matched=" << matched_ranges
+		<< " already_shared=" << already_shared
+		<< " rejected=" << rejected_ranges
+		<< " io_backoff=" << io_backoff << "s\n";
+
+	Statement projects(mem.get(), R"SQL(
+		SELECT json_extract(value, '$.path'), coalesce(json_extract(value, '$.bytes'), 0),
+			coalesce(json_extract(value, '$.sourceBytes'), 0)
+		FROM json_each(?1, '$.projects')
+		WHERE coalesce(json_extract(value, '$.bytes'), 0) > 0
+			OR coalesce(json_extract(value, '$.sourceBytes'), 0) > 0
+		LIMIT 10
+	)SQL");
+	projects.bind(1, raw);
+	bool any_projects = false;
+	for (unsigned idx = 1; projects.next(); ++idx) {
+		if (!any_projects) {
+			std::cout << "\nTop scopes:\n";
+			any_projects = true;
+		}
+		std::cout << "  " << idx << ". " << format_bytes(projects.number(1))
+			<< "  " << shorten_home(projects.bytes(0));
+		if (projects.number(2) > 0) {
+			std::cout << "  (source: " << format_bytes(projects.number(2)) << ')';
+		}
+		std::cout << '\n';
+	}
+	projects.reset();
+
+	Statement pairs(mem.get(), R"SQL(
+		SELECT json_extract(value, '$.a'), json_extract(value, '$.b'),
+			coalesce(json_extract(value, '$.bytes'), 0)
+		FROM json_each(?1, '$.pairs')
+		LIMIT 10
+	)SQL");
+	pairs.bind(1, raw);
+	bool any_pairs = false;
+	for (unsigned idx = 1; pairs.next(); ++idx) {
+		if (!any_pairs) {
+			std::cout << "\nTop scope pairs:\n";
+			any_pairs = true;
+		}
+		std::cout << "  " << idx << ". " << format_bytes(pairs.number(2))
+			<< "  " << shorten_home(pairs.bytes(0)) << " <-> " << shorten_home(pairs.bytes(1)) << '\n';
+	}
+	pairs.reset();
+
+	Statement recent(mem.get(), R"SQL(
+		SELECT json_extract(value, '$.source'), json_extract(value, '$.destination'),
+			coalesce(json_extract(value, '$.bytes'), 0)
+		FROM json_each(?1, '$.recentEvents')
+		ORDER BY key DESC
+		LIMIT 5
+	)SQL");
+	recent.bind(1, raw);
+	bool any_recent = false;
+	while (recent.next()) {
+		if (!any_recent) {
+			std::cout << "\nRecent sharing events:\n";
+			any_recent = true;
+		}
+		std::cout << "  - " << format_bytes(recent.number(2))
+			<< "  " << shorten_home(recent.bytes(0)) << " -> " << shorten_home(recent.bytes(1)) << '\n';
+	}
+	recent.reset();
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 try {
 	std::vector<string> roots, priority_roots;
 	string state;
-	bool once = false, discover = false, stats = false;
+	bool once = false, discover = false, stats = false, summary = false;
 	long interval = 300;
+	std::optional<double> psi_limit;
+	std::optional<unsigned> max_dedup_ops;
+	std::optional<unsigned> max_scan_ops;
+	enum { opt_summary = 1010, opt_psi_limit, opt_max_dedup_ops, opt_max_scan_ops };
 	int control_action = 0;
 	bool automatic = false, automatic_io = false;
 	const option options[] = {
@@ -1956,6 +2484,10 @@ try {
 		{"once", no_argument, nullptr, '1'},
 		{"discover", no_argument, nullptr, 'd'},
 		{"stats", no_argument, nullptr, 't'},
+		{"summary", no_argument, nullptr, opt_summary},
+		{"psi-limit", required_argument, nullptr, opt_psi_limit},
+		{"max-dedup-ops", required_argument, nullptr, opt_max_dedup_ops},
+		{"max-scan-ops", required_argument, nullptr, opt_max_scan_ops},
 		{"pause", no_argument, nullptr, 1000},
 		{"resume", no_argument, nullptr, 1001},
 		{"status", no_argument, nullptr, 1002},
@@ -1991,6 +2523,34 @@ try {
 		case '1': once = true; break;
 		case 'd': discover = true; break;
 		case 't': stats = true; break;
+		case opt_summary: summary = true; break;
+		case opt_psi_limit: {
+			char *end = nullptr;
+			const double value = std::strtod(optarg, &end);
+			if (end == optarg || *end || !std::isfinite(value) || value < 0.0 || value > 100.0) {
+				throw std::runtime_error("--psi-limit expects 0 to 100");
+			}
+			psi_limit = value;
+			break;
+		}
+		case opt_max_dedup_ops: {
+			char *end = nullptr;
+			const long value = std::strtol(optarg, &end, 10);
+			if (end == optarg || *end || value < 0 || value > 100000) {
+				throw std::runtime_error("--max-dedup-ops expects 0 to 100000");
+			}
+			max_dedup_ops = static_cast<unsigned>(value);
+			break;
+		}
+		case opt_max_scan_ops: {
+			char *end = nullptr;
+			const long value = std::strtol(optarg, &end, 10);
+			if (end == optarg || *end || value < 0 || value > 100000) {
+				throw std::runtime_error("--max-scan-ops expects 0 to 100000");
+			}
+			max_scan_ops = static_cast<unsigned>(value);
+			break;
+		}
 		case 1000: case 1001: case 1002:
 			if (control_action) throw std::runtime_error("choose one control action");
 			control_action = opt; break;
@@ -1999,7 +2559,9 @@ try {
 		case 'h':
 			std::cout << "Usage: project-bees [--root DIR]... [--state-dir DIR]\n"
 				"                    [--priority-root DIR]...\n"
-				"                    [--interval SECONDS] [--once | --discover | --stats]\n"
+				"                    [--interval SECONDS] [--psi-limit PERCENT]\n"
+				"                    [--max-dedup-ops OPS] [--max-scan-ops OPS]\n"
+				"                    [--once | --discover | --stats | --summary]\n"
 				"Discover Git/README projects, build/dependency directories, and named backups on mounted\n"
 				"writable Btrfs filesystems and deduplicate ranges across scopes.\n"
 				"Default system scans prioritize build caches, backups, opt applications, and user data.\n"
@@ -2008,12 +2570,15 @@ try {
 				"--pause / --resume / --status control the same --state-dir.\n"
 				"--auto-pause / --auto-pause-memory enables memory PSI pauses (default off).\n"
 				"--auto-pause-io independently enables I/O full avg60 PSI pauses (default off).\n"
-				"--stats prints the daemon's cumulative statistics as JSON.\n";
+				"Daemon mode paces random I/O (defaults: --psi-limit 5 --max-dedup-ops 20 --max-scan-ops 200);\n"
+				"pass 0 to disable a limit. --once runs unthrottled unless limits are specified.\n"
+				"--stats prints the daemon's cumulative statistics as JSON.\n"
+				"--summary prints a human-readable summary of the latest statistics snapshot.\n";
 			return 0;
 		default: return 2;
 		}
 	}
-	if (optind != argc || once + discover + stats + bool(control_action) > 1) {
+	if (optind != argc || once + discover + stats + summary + bool(control_action) > 1) {
 		throw std::runtime_error("invalid arguments; see --help");
 	}
 	std::signal(SIGINT, stop);
@@ -2043,23 +2608,37 @@ try {
 		std::cout << report.rdbuf();
 		return std::cout ? 0 : 1;
 	}
+	if (summary) {
+		print_summary(state + "/stats.json");
+		return std::cout ? 0 : 1;
+	}
 	const ScanPolicy policy(priority_roots, roots);
 	if (discover) {
 		walk(roots, state, policy, [](const Repository &repo) { std::cout << repo.path << '\n'; },
 			[](const Repository &, const string &, const struct stat &) {});
 		return 0;
 	}
+	IoBudget budget;
+	budget.psi_limit = psi_limit.value_or(once ? 0.0 : 5.0);
+	budget.max_dedup_ops = max_dedup_ops.value_or(once ? 0u : 20u);
+	budget.max_scan_ops = max_scan_ops.value_or(once ? 0u : 200u);
+	IoPacer pacer(budget);
+
 	fs::create_directories(state);
-	Index index(state, policy, automatic, "/proc/pressure/memory", automatic_io);
+	Index index(state, policy, pacer, automatic, "/proc/pressure/memory", automatic_io);
 	fs::remove(state + "/paused");
 	if (automatic && !read_pressure("/proc/pressure/memory"))
 		std::cerr << "project-bees: memory PSI unavailable; manual pause remains available\n";
 	if (automatic_io && !read_pressure("/proc/pressure/io", "full", "avg60"))
 		std::cerr << "project-bees: I/O PSI unavailable; memory and manual controls remain independent\n";
-	std::cout << "project-bees running, scan interval=" << interval << "s" << std::endl;
+	std::cout << "project-bees running, scan interval=" << interval << "s"
+		<< " psi_limit=" << budget.psi_limit << "%"
+		<< " max_dedup_ops=" << budget.max_dedup_ops
+		<< " max_scan_ops=" << budget.max_scan_ops << std::endl;
 	while (!stopping) {
 		index.checkpoint();
 		if (stopping) break;
+		std::set<string> completed_priority;
 		for (const auto &path : policy.priority_roots(roots)) {
 			// Explicitly limited scans keep their original single-pass behavior
 			// unless the caller requests an early pass as well.
@@ -2070,9 +2649,10 @@ try {
 				break;
 			}
 			std::cout << "priority scan root=" << path << std::endl;
-			index.scan({path}, false, &roots);
+			index.scan({path}, false, &roots, &completed_priority);
 			if (!stopping) {
 				index.dedup(true);
+				completed_priority.insert(path);
 			}
 		}
 		if (stopping) {

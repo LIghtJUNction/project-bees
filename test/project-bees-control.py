@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'running=0 requested=1 paused=0' in control('pause')
     assert 'requested=1' in control('pause')
     with (Path(tmp) / 'log').open('w') as log:
-        daemon = subprocess.Popen([str(binary), '--state-dir', str(state), '--root', str(root), '--interval', '1'], stdout=log, stderr=log)
+        daemon = subprocess.Popen([str(binary), '--state-dir', str(state), '--root', str(root), '--interval', '1', '--psi-limit', '0'], stdout=log, stderr=log)
         try:
             wait_for('running=1 requested=1 paused=1')
             db = sqlite3.connect(state / 'index.sqlite3')

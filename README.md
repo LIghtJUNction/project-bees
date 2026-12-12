@@ -11,7 +11,7 @@ copy-on-write.
 ## How block sharing works
 
 The index hashes aligned 128 KiB chunks to find candidate matches. It can merge
-consecutive matching chunks into a request of up to 1 MiB. A matching hash is
+consecutive matching chunks into a request of up to 4 MiB. A matching hash is
 only a candidate: the Btrfs deduplication ioctl compares the actual bytes before
 sharing the physical range. Files keep their names and contents, and later
 writes use copy-on-write. When FIEMAP shows that both ranges already map to
@@ -190,14 +190,24 @@ systemctl --user enable --now project-bees.service
 journalctl --user -u project-bees.service -f
 ```
 
-The service runs with low CPU and I/O priority and a soft memory limit of
-256 MiB, including filesystem cache charged to the service. The default index
-directory is `${XDG_STATE_HOME:-$HOME/.local/state}/project-bees`. Use
-`--state-dir DIR` to keep separate indexes for different scans.
+The service runs with idle CPU and I/O scheduling (`CPUSchedulingPolicy=idle`,
+`IOSchedulingClass=idle`, `Nice=19`, `IOWeight=10`) and a soft memory limit of
+256 MiB, including filesystem cache charged to the service. In daemon mode,
+`project-bees` also paces random scan and deduplication operations
+(`--max-scan-ops 200`, `--max-dedup-ops 20`), backs off cooperatively when
+Linux `/proc/pressure/io` pressure exceeds `--psi-limit 5`%, releases hashed
+file pages with `POSIX_FADV_DONTNEED`, and skips already-scanned child priority
+roots within the same cycle to avoid Btrfs metadata lock contention and desktop
+I/O stutter. Pass `0` to disable any pacing limit; `--once` runs unthrottled
+unless limits are explicitly passed. The default index directory is
+`${XDG_STATE_HOME:-$HOME/.local/state}/project-bees`. Use `--state-dir DIR` to
+keep separate indexes for different scans.
 
 ## Deduplication statistics
 
 `project-bees --stats` prints the latest `stats.json` from the state directory.
+`project-bees --summary` prints a human-readable summary of the latest snapshot
+for quick terminal inspection.
 The daemon stores cumulative counters in SQLite and atomically replaces the
 JSON snapshot after completed scan and deduplication batches. Readers can
 inspect it while the service is running. The dashboard refreshes on file
@@ -271,12 +281,20 @@ statistics above keep their history.
 | `matchedRanges` | Matching ranges accepted by Btrfs or confirmed to already share the same blocks |
 | `alreadySharedRanges` | Subset of matches that already shared the same blocks and skipped a redundant deduplication request |
 | `rejectedRanges` | Deduplication attempts rejected by Btrfs |
+| `ioBackoffSeconds` | Cumulative seconds spent yielding due to Linux I/O pressure (PSI) in the current pass |
 | `nextScanAt` | Planned next scan time while idle; zero in other phases |
 
-Progress is published periodically as work advances, with a ten-second target
-between updates. A slow filesystem operation or a large file can delay an update;
-there is no reliable total-file count before discovery finishes, so the dashboard
-uses actual counts and phase age instead of a synthetic percentage.
+The daemon publishes a snapshot on each phase change and at the end of each
+pass. During a pass, it schedules the next update from the size of the previous
+snapshot. It allows one second per 256 KiB, rounded up and bounded between 10
+and 60 seconds. A 13 MiB report updates every 52 seconds. A busy filesystem
+can delay an update. The dashboard shows counts and phase age because the
+total number of files is unknown until discovery finishes.
+
+The user service keeps SQLite scratch files in a private runtime directory.
+The index, its write-ahead log and published snapshots stay in the state
+directory. If a scan stops while hashing a file, the next pass discards the
+partial hash list and reads that file again.
 
 Read the activity together with `updatedAt`: a saved phase is not a liveness
 check. The dashboard marks old active snapshots as stale instead of claiming
@@ -295,10 +313,11 @@ repeated restarts delay its first deduplication stage.
 ## Scope and resource use
 
 The index keeps 128 KiB content hashes and combines consecutive matches from
-the same source into requests of at most 1 MiB. Btrfs verifies each request's
-contents. If a combined range is rejected, the daemon retries its first
-128 KiB chunk before trying another source. Gaps or a change in the selected
-source end a combined range. Repeated chunks retain the same first source
+the same source into requests of at most 4 MiB. Btrfs verifies each request's
+contents. If the data differs, the daemon retries with progressively shorter
+chunk-aligned prefixes before trying another source. Other permanent errors
+fall back directly to the first chunk. Gaps or a change in the selected source
+end a combined range. Repeated chunks retain the same first source
 selection as individual requests. Range counters count accepted requests;
 byte counters continue to measure newly shared logical bytes.
 
