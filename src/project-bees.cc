@@ -1911,9 +1911,12 @@ public:
 			add.bind(12, -1).run();
 			const auto id = sqlite3_last_insert_rowid(sql);
 			bool complete = true;
-			off_t advise_from = 0;
+			// Let the kernel reclaim streamed data under pressure. Forcing
+			// eviction here makes Btrfs reread it during byte comparison.
+			if (st.st_size >= static_cast<off_t>(chunk_size)) {
+				(void)posix_fadvise(fd, 0, 0, POSIX_FADV_NOREUSE);
+			}
 			off_t data_end = 0;
-			unsigned hashed_in_file = 0;
 			for (off_t offset = 0; offset < st.st_size;) {
 				if (offset >= data_end) {
 					// Discover each data run once. Round the start down so a
@@ -1946,17 +1949,8 @@ public:
 					++activity.indexed_chunks;
 				}
 				offset += len;
-				if ((++hashed_in_file & 15) == 0) {
-					// Release hashed pages incrementally and check I/O pressure so
-					// multi-hundred-MiB files never saturate RAM or block desktop I/O.
-					(void)posix_fadvise(fd, advise_from, offset - advise_from, POSIX_FADV_DONTNEED);
-					advise_from = offset;
-				}
 				report_scan();
 			}
-			// Release remaining scanned file pages so background hashing does not evict
-			// interactive desktop binaries, fonts, or shell configs from RAM.
-			(void)posix_fadvise(fd, advise_from, 0, POSIX_FADV_DONTNEED);
 			ensure_tx();
 			if (!complete || !current(fd, stamp)) {
 				remove.bind(1, path).run();
@@ -2121,9 +2115,6 @@ public:
 					for (const auto *candidate = first ? &*first : nullptr; !stopping && candidate;
 						candidate = next_candidate()) {
 						if (source_id != candidate->id) {
-							if (static_cast<int>(source) >= 0) {
-								(void)posix_fadvise(source, 0, 0, POSIX_FADV_DONTNEED);
-							}
 							source_id = candidate->id;
 							source = open_indexed(candidate->path, candidate->root,
 								candidate->repo, candidate->stamp, policy, state, mounts);
@@ -2231,10 +2222,6 @@ public:
 					}
 				}
 				chunks.reset();
-				if (static_cast<int>(source) >= 0) {
-					(void)posix_fadvise(source, 0, 0, POSIX_FADV_DONTNEED);
-				}
-				(void)posix_fadvise(dest, 0, 0, POSIX_FADV_DONTNEED);
 			}
 			if (!retry && !stopping) {
 				ensure_tx();

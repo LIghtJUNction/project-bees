@@ -192,14 +192,18 @@ journalctl --user -u project-bees.service -f
 
 The service runs with idle CPU and I/O scheduling (`CPUSchedulingPolicy=idle`,
 `IOSchedulingClass=idle`, `Nice=19`, `IOWeight=10`) and a soft memory limit of
-256 MiB, including filesystem cache charged to the service. In daemon mode,
-`project-bees` also paces random scan and deduplication operations
-(`--max-scan-ops 200`, `--max-dedup-ops 20`), backs off cooperatively when
-Linux `/proc/pressure/io` pressure exceeds `--psi-limit 5`%, releases hashed
-file pages with `POSIX_FADV_DONTNEED`, and skips already-scanned child priority
-roots within the same cycle to avoid Btrfs metadata lock contention and desktop
-I/O stutter. Pass `0` to disable any pacing limit; `--once` runs unthrottled
-unless limits are explicitly passed. The default index directory is
+256 MiB, including filesystem cache charged to the service.
+
+The daemon defaults to 200 scan operations and 20 deduplication operations
+per second (`--max-scan-ops 200` and `--max-dedup-ops 20`). It waits when
+I/O pressure reaches the configured threshold (`--psi-limit 5` for 5%).
+Set a limit to zero to disable it. With `--once`, only explicit limits apply.
+
+Each priority pass skips child directories already scanned in that cycle.
+During hashing, `POSIX_FADV_NOREUSE` lets the kernel reclaim pages under
+pressure while keeping recently read data available for Btrfs comparisons.
+
+The default index directory is
 `${XDG_STATE_HOME:-$HOME/.local/state}/project-bees`. Use `--state-dir DIR` to
 keep separate indexes for different scans.
 
