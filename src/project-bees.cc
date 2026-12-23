@@ -59,6 +59,15 @@ void control_marker(const string &path)
 	if (!fd) throw std::system_error(errno, std::generic_category(), "write scan control");
 	crucible::write_or_die(fd, "paused\n");
 }
+// All control marker changes and the transient daemon-lock probe use this
+// guard. Startup must take the same guard before testing the daemon lock.
+Fd lock_scan_control(const string &state)
+{
+	Fd guard = open((state + "/control.lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
+	if (!guard || flock(guard, LOCK_EX) < 0) throw std::runtime_error("cannot lock scan control");
+	return guard;
+}
+
 struct IoBudget {
 	unsigned max_scan_ops = 0;
 	unsigned max_dedup_ops = 0;
@@ -1795,9 +1804,16 @@ public:
 		: state(directory), policy(scan_policy), pacer(io_pacer), auto_pause(automatic), auto_pause_io(automatic_io),
 		  psi_path(std::move(psi)), io_psi_path(std::move(io_psi))
 	{
-		lock = open((state + "/lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
-		if (!lock || flock(lock, LOCK_EX | LOCK_NB) < 0) {
-			throw std::runtime_error("cannot lock index (is project-bees already running?): " + state);
+		{
+			// A status command temporarily holds this lock when no daemon is
+			// running. Serialize startup with its probe, but keep the genuine
+			// duplicate-daemon test non-blocking and release the guard before
+			// SQLite initialization or other potentially slow work.
+			const auto guard = lock_scan_control(state);
+			lock = open((state + "/lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
+			if (!lock || flock(lock, LOCK_EX | LOCK_NB) < 0) {
+				throw std::runtime_error("cannot lock index (is project-bees already running?): " + state);
+			}
 		}
 		sqlite3 *connection = nullptr;
 		const int code = sqlite3_open_v2((state + "/index.sqlite3").c_str(), &connection,
@@ -1829,8 +1845,7 @@ public:
 		if (now < next_control || stopping) return;
 		bool paused;
 		do {
-			Fd guard = open((state + "/control.lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
-			if (!guard || flock(guard, LOCK_EX) < 0) throw std::runtime_error("cannot lock scan control");
+			const auto guard = lock_scan_control(state);
 			if (auto_pause && pressure.sample(std::chrono::duration<double>(now.time_since_epoch()).count(), read_pressure(psi_path)))
 				control_marker(state + "/auto-pause");
 			if (auto_pause_io && io_pressure.sample(std::chrono::duration<double>(now.time_since_epoch()).count(),
@@ -2651,8 +2666,7 @@ try {
 	state = fs::weakly_canonical(fs::absolute(state.empty() ? state_directory() : state)).string();
 	if (control_action) {
 		fs::create_directories(state);
-		Fd guard = open((state + "/control.lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
-		if (!guard || flock(guard, LOCK_EX) < 0) throw std::runtime_error("cannot lock scan control");
+		const auto guard = lock_scan_control(state);
 		if (control_action == 1000) control_marker(state + "/pause");
 		if (control_action == 1001) { fs::remove(state + "/pause"); fs::remove(state + "/auto-pause"); fs::remove(state + "/auto-pause-io"); }
 		Fd daemon = open((state + "/lock").c_str(), O_CLOEXEC | O_NOFOLLOW | O_RDWR);
