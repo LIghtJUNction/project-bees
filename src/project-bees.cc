@@ -490,7 +490,8 @@ bool artifact_name(std::string_view name)
 		".pytest_cache", ".ruff_cache", ".next", ".nuxt", ".svelte-kit", ".angular",
 		".parcel-cache", ".turbo", ".yarn", ".gradle", ".dart_tool", "Pods", ".build", "_build",
 		".zig-cache", "zig-cache", "zig-out", "zig-pkg",
-		".stack-work", "dist-newstyle", "_opam"}) {
+		".stack-work", "dist-newstyle", "_opam",
+		".terraform", ".pixi", ".direnv"}) {
 		if (name == candidate) {
 			return true;
 		}
@@ -616,7 +617,7 @@ class ScanPolicy {
 
 	void prioritize(const string &path)
 	{
-		if (std::find(priority.begin(), priority.end(), path) == priority.end()) {
+		if (!path.empty() && std::find(priority.begin(), priority.end(), path) == priority.end()) {
 			priority.push_back(path);
 		}
 	}
@@ -685,18 +686,88 @@ public:
 		const auto bundle = environment_directory("BUNDLE_USER_HOME", child_directory(home, ".bundle"));
 		const auto mise = environment_directory("MISE_DATA_DIR", child_directory(data, "mise"));
 		const auto asdf = environment_directory("ASDF_DATA_DIR", child_directory(home, ".asdf"));
+		const auto rye = environment_directory("RYE_HOME", child_directory(home, ".rye"));
+		const auto mamba = environment_directory("MAMBA_ROOT_PREFIX", child_directory(home, "micromamba"));
+		const auto android = environment_directory("ANDROID_HOME",
+			environment_directory("ANDROID_SDK_ROOT", child_directory(home, "Android/Sdk")));
+		const auto steam = child_directory(data, "Steam/steamapps");
 		const auto nvm_config = environment_directory("XDG_CONFIG_HOME", {});
 		const auto nvm = environment_directory("NVM_DIR", nvm_config.empty() ?
 			child_directory(home, ".nvm") : child_directory(nvm_config, "nvm"));
+		// Explicit early passes for conventional developer and agent worktree locations.
+		// Prioritize traversal without admitting unrelated files in a generic container;
+		// actual Git/README/artifact scope checks still determine ownership.
+		for (const auto *name : {"worktrees", ".worktrees", "Worktrees", "worktree",
+			"Projects", "projects", "work", "workspace", "workspaces", "src", "code",
+			"dev", "Development", "git", "repos", "GitHub", "github",
+			"Documents/GITHUB", "Documents/GitHub", "Documents/Projects"}) {
+			prioritize(child_directory(home, name));
+		}
+		// Agent homes mix non-Git application data with linked checkouts.
+		// Admit the whole home while letting each nested checkout own its files.
+		for (const auto *name : {".agents", ".antigravity", ".augment", ".claude",
+			".cline", ".codex", ".continue", ".copilot", ".crush", ".cursor", ".gemini",
+			".kilocode", ".kiro", ".lmstudio", ".ollama", ".openclaw", ".opencode",
+			".pi", ".pixel-agents", ".qwen", ".roo", ".windsurf"}) {
+			const auto agent = child_directory(home, name);
+			prioritize(child_directory(agent, "worktrees"));
+			prioritize(child_directory(agent, "worktree"));
+			prioritize(child_directory(agent, "workspaces"));
+			add(agent);
+		}
+		for (const auto *name : {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"}) {
+			const auto agent = environment_directory(name, {});
+			prioritize(child_directory(agent, "worktrees"));
+			prioritize(child_directory(agent, "worktree"));
+			prioritize(child_directory(agent, "workspaces"));
+			add(agent);
+		}
+		add(environment_directory("OLLAMA_MODELS", {}));
 		add_managed(environment_directory("MISE_INSTALLS_DIR", child_directory(mise, "installs")), 2);
 		add_managed(environment_directory("MISE_DOWNLOADS_DIR", child_directory(mise, "downloads")), 2);
 		add_managed(environment_directory("UV_PYTHON_INSTALL_DIR", child_directory(data, "uv/python")), 1);
+		add_managed(environment_directory("UV_TOOL_DIR", child_directory(data, "uv/tools")), 1);
+		add_managed(child_directory(environment_directory("PIPX_HOME", child_directory(data, "pipx")), "venvs"), 1);
 		add_managed(child_directory(nvm, "versions/node"), 1);
+		add_managed(child_directory(environment_directory("FNM_DIR", child_directory(data, "fnm")), "node-versions"), 1);
+		add_managed(child_directory(environment_directory("VOLTA_HOME", child_directory(home, ".volta")), "tools/image"), 2);
+		add_managed(child_directory(environment_directory("PROTO_HOME", child_directory(home, ".proto")), "tools"), 2);
 		add_managed(child_directory(environment_directory("PYENV_ROOT", child_directory(home, ".pyenv")), "versions"), 1);
 		add_managed(child_directory(environment_directory("RBENV_ROOT", child_directory(home, ".rbenv")), "versions"), 1);
+		add_managed(child_directory(environment_directory("GOENV_ROOT", child_directory(home, ".goenv")), "versions"), 1);
+		add_managed(child_directory(home, "sdk"), 1);
+		add_managed(child_directory(rye, "py"), 1);
+		add_managed(child_directory(rye, "tools"), 1);
+		add_managed(environment_directory("FVM_CACHE_PATH", child_directory(home, "fvm/versions")), 1);
 		add_managed(child_directory(environment_directory("SDKMAN_DIR", child_directory(home, ".sdkman")), "candidates"), 2);
 		add_managed(child_directory(asdf, "installs"), 2);
 		add_managed(child_directory(asdf, "downloads"), 2);
+		for (const auto &conda_envs : {
+			child_directory(home, "miniconda3/envs"), child_directory(home, "anaconda3/envs"),
+			child_directory(home, "miniforge3/envs"), child_directory(home, "mambaforge/envs"),
+			child_directory(home, ".conda/envs"), child_directory(mamba, "envs"),
+			child_directory(home, ".pixi/envs")}) {
+			add_managed(conda_envs, 1);
+		}
+		for (const auto &ide_ext : {
+			child_directory(home, ".vscode/extensions"), child_directory(home, ".vscode-oss/extensions"),
+			child_directory(home, ".cursor/extensions"), child_directory(home, ".antigravity/extensions"),
+			child_directory(home, ".windsurf/extensions")}) {
+			add_managed(ide_ext, 1);
+		}
+		add_managed(child_directory(data, "JetBrains/Toolbox/apps"), 2);
+		add_managed(child_directory(cache, "ms-playwright"), 1);
+		add_managed(child_directory(gradle, "jdks"), 1);
+		add_managed(child_directory(gradle, "wrapper/dists"), 1);
+		add_managed(child_directory(android, "build-tools"), 1);
+		add_managed(child_directory(android, "ndk"), 1);
+		add_managed(child_directory(android, "platforms"), 1);
+		add_managed(child_directory(steam, "compatdata"), 1);
+		add_managed(child_directory(steam, "common"), 1);
+		add_managed(child_directory(data, "bottles/bottles"), 1);
+		add_managed(child_directory(data, "bottles/runners"), 1);
+		add_managed(child_directory(home, ".var/app/com.usebottles.bottles/data/bottles/bottles"), 1);
+		add_managed(child_directory(home, ".var/app/com.usebottles.bottles/data/bottles/runners"), 1);
 		add_files(child_directory(home, ".local/bin"));
 		add_files(child_directory(cargo, "bin"));
 		add_files(child_directory(data, "claude/versions"));
@@ -721,10 +792,16 @@ public:
 			environment_directory("UV_CACHE_DIR", child_directory(cache, "uv")),
 			environment_directory("PIP_CACHE_DIR", child_directory(cache, "pip")),
 			child_directory(cache, "pypoetry"),
+			child_directory(home, "miniconda3/pkgs"), child_directory(home, "anaconda3/pkgs"),
+			child_directory(home, "miniforge3/pkgs"), child_directory(home, "mambaforge/pkgs"),
+			child_directory(home, ".conda/pkgs"), child_directory(mamba, "pkgs"),
+			child_directory(cache, "rattler"),
 			environment_directory("npm_config_cache", child_directory(home, ".npm")),
 			environment_directory("YARN_CACHE_FOLDER", child_directory(cache, "yarn")),
 			child_directory(home, ".yarn/berry"),
 			child_directory(environment_directory("PNPM_HOME", child_directory(data, "pnpm")), "store"),
+			child_directory(cache, "pnpm"), child_directory(cache, "node-gyp"),
+			child_directory(cache, "electron"),
 			child_directory(home, ".bun/install/cache"),
 			environment_directory("PUB_CACHE", child_directory(home, ".pub-cache")),
 			environment_directory("COMPOSER_CACHE_DIR", child_directory(cache, "composer")),

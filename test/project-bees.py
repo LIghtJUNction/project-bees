@@ -1730,6 +1730,109 @@ def test_nested_priority_skip(root):
     print("Passed nested priority root deduplication without redundant re-traversal")
 
 
+def test_expanded_ecosystem_scopes(root):
+    home = root / "ecosystem-home"
+    home.mkdir()
+    state = root / "ecosystem-state"
+    env = managed_environment(home)
+    content = os.urandom(CHUNK_SIZE)
+
+    targets = (
+        (home / "miniconda3" / "envs" / "env-a" / "lib" / "libfoo.so",
+            home / "miniconda3" / "envs" / "env-a"),
+        (home / "miniconda3" / "envs" / "env-b" / "lib" / "libfoo.so",
+            home / "miniconda3" / "envs" / "env-b"),
+        (home / ".vscode" / "extensions" / "pub.ext-1.0" / "server.bin",
+            home / ".vscode" / "extensions" / "pub.ext-1.0"),
+        (home / ".cursor" / "extensions" / "pub.ext-1.0" / "server.bin",
+            home / ".cursor" / "extensions" / "pub.ext-1.0"),
+        (home / ".cache" / "ms-playwright" / "chromium-1148" / "chrome.bin",
+            home / ".cache" / "ms-playwright" / "chromium-1148"),
+        (home / ".cache" / "ms-playwright" / "chromium-1161" / "chrome.bin",
+            home / ".cache" / "ms-playwright" / "chromium-1161"),
+        (home / ".local" / "share" / "uv" / "tools" / "ruff" / "bin" / "tool.bin",
+            home / ".local" / "share" / "uv" / "tools" / "ruff"),
+        (home / ".local" / "share" / "Steam" / "steamapps" / "compatdata" / "100" / "pfx" / "a.dll",
+            home / ".local" / "share" / "Steam" / "steamapps" / "compatdata" / "100"),
+        (home / ".local" / "share" / "Steam" / "steamapps" / "compatdata" / "200" / "pfx" / "a.dll",
+            home / ".local" / "share" / "Steam" / "steamapps" / "compatdata" / "200"),
+        (home / ".local" / "share" / "bottles" / "bottles" / "win-a" / "drive_c" / "a.dll",
+            home / ".local" / "share" / "bottles" / "bottles" / "win-a"),
+        (home / ".local" / "share" / "bottles" / "bottles" / "win-b" / "drive_c" / "a.dll",
+            home / ".local" / "share" / "bottles" / "bottles" / "win-b"),
+        (home / "infra" / ".terraform" / "providers" / "provider.bin",
+            home / "infra" / ".terraform"),
+    )
+    scopes = {}
+    for file_path, scope_path in targets:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        scopes[put(file_path, content)] = scope_path
+
+    discovered = set(discover(home, state, env=env))
+    assert {str(scope) for scope in scopes.values()} <= discovered, discovered
+    expected = (len(scopes) - 1) * CHUNK_SIZE
+    report = run_once(home, state, expected, env=env)
+    reference = next(iter(scopes))
+    for path in scopes:
+        assert path.read_bytes() == content
+        assert shared_range(reference, 0, path, 0, CHUNK_SIZE), (path, report)
+    with sqlite3.connect(state / "index.sqlite3") as db:
+        assert set(db.execute("SELECT path,root FROM files")) == {
+            (os.fsencode(path), os.fsencode(scope)) for path, scope in scopes.items()
+        }
+    print("Passed expanded ecosystem scopes (Conda, IDE extensions, Playwright, uv tools, Steam Proton, Terraform)")
+
+
+def test_ai_homes_and_worktrees(root):
+    home = root / "ai-home"
+    home.mkdir()
+    env = managed_environment(home)
+    env["CODEX_HOME"] = str(home / "custom-agent")
+    state = root / "ai-state"
+    checkout = home / "checkout"
+    git("init", "-q", checkout)
+    git("-C", checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "commit", "--allow-empty", "-qm", "initial")
+
+    codex = home / ".codex"
+    claude = home / ".claude"
+    custom = home / "custom-agent"
+    for directory in (codex, claude, custom):
+        (directory / "sessions").mkdir(parents=True)
+    worktrees = [codex / "worktrees" / "first", claude / "worktrees" / "second",
+                 custom / "workspaces" / "third", home / "worktrees" / "fourth",
+                 home / ".worktrees" / "fifth", home / "Projects" / "sixth",
+                 home / "Documents" / "GITHUB" / "seventh", home / "src" / "eighth",
+                 home / "code" / "ninth"]
+    for worktree in worktrees:
+        git("-C", checkout, "worktree", "add", "-q", "--detach", worktree)
+
+    worktree_content = os.urandom(CHUNK_SIZE)
+    agent_content = os.urandom(CHUNK_SIZE)
+    worktree_files = [put(path / "common", worktree_content) for path in (checkout, *worktrees)]
+    agent_files = [put(path / "sessions" / "common", agent_content) for path in (codex, claude, custom)]
+    # Ordinary files alongside linked worktrees do not become eligible only
+    # because the containing developer directory is a priority scan location.
+    outside = put(home / "Projects" / "unrelated.bin", worktree_content)
+    expected_scopes = {checkout, *worktrees, codex / "sessions", claude / "sessions", custom / "sessions"}
+
+    discovered = set(discover(home, state, env=env))
+    assert {str(scope) for scope in expected_scopes} <= discovered, discovered
+    assert str(home / "Projects") not in discovered, discovered
+    run_once(home, state, (len(worktrees) + len(agent_files) - 1) * CHUNK_SIZE, env=env)
+    for files, content in ((worktree_files, worktree_content), (agent_files, agent_content)):
+        assert all(path.read_bytes() == content for path in files)
+        assert all(shared_range(files[0], 0, path, 0, CHUNK_SIZE) for path in files[1:])
+    with sqlite3.connect(state / "index.sqlite3") as db:
+        owners = dict(db.execute("SELECT path,root FROM files"))
+        for path in (*worktree_files, *agent_files):
+            assert owners[os.fsencode(path)] == os.fsencode(path.parent)
+        assert os.fsencode(outside) not in owners
+    assert outside.read_bytes() == worktree_content
+    assert not shared_range(worktree_files[0], 0, outside, 0, CHUNK_SIZE)
+    print("Passed cross-worktree and AI home deduplication, including conventional project roots")
+
+
 if __name__ == "__main__":
     test_parent = Path(os.environ.get("PROJECT_BEES_TEST_DIR", BINARY.parents[1])).resolve()
     fstype = subprocess.check_output(["stat", "-f", "-c", "%T", test_parent], text=True).strip()
@@ -1766,3 +1869,5 @@ if __name__ == "__main__":
         test_io_pacing_and_summary(Path(directory))
         test_interrupted_hash_resume(Path(directory))
         test_nested_priority_skip(Path(directory))
+        test_expanded_ecosystem_scopes(Path(directory))
+        test_ai_homes_and_worktrees(Path(directory))

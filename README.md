@@ -90,8 +90,9 @@ limit earlier; the option never widens an explicit `--root` limit.
 ### Scan order and recognized scopes
 
 Default system scans process likely duplicate locations before a complete
-discovery pass: managed tool installations, local tools, Flatpak application
-data, `/var/tmp`, common language caches, application and backup containers,
+discovery pass: common project/worktree directories, AI application worktrees and homes,
+managed tool installations, local tools,
+Flatpak application data, `/var/tmp`, common language caches, application and backup containers,
 and the XDG cache, data, configuration and state directories.
 Each priority directory is scanned and deduplicated before the
 next one. This order is a heuristic based on where repeated builds and installed
@@ -99,16 +100,25 @@ dependencies accumulate; contents still determine whether a match is valid.
 
 | Area | Discovery examples |
 | --- | --- |
-| JavaScript / TypeScript | `node_modules`, `.yarn`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`; npm, Yarn, pnpm and Bun caches |
-| Rust / JVM | `target`, `.gradle`; Cargo registry/Git, Rustup toolchains, Maven, Gradle, Ivy and Coursier caches |
-| Python | `.venv`, `venv`, `site-packages`, `__pycache__`, `.tox`, `.nox`; pip, uv and Poetry caches |
+| JavaScript / TypeScript | `node_modules`, `.yarn`, `.next`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.turbo`; npm, Yarn, pnpm, node-gyp, Electron and Bun caches; `ms-playwright` browser versions |
+| Rust / JVM | `target`, `.gradle`; Cargo registry/Git, Rustup toolchains, Maven, Gradle caches/JDKs/wrappers, Ivy and Coursier caches |
+| Python | `.venv`, `venv`, `site-packages`, `__pycache__`, `.tox`, `.nox`, `.pixi`; pip, uv, Poetry, Conda/Mamba and Rattler caches; Conda/Mamba/Pixi envs, uv tools, pipx venvs |
 | C/C++ / .NET | CMake build trees; manifest-qualified `build`, `bin`, `obj`, `out`, `artifacts`; ccache, sccache and NuGet caches |
-| Other language ecosystems | `.dart_tool`, `Pods`, `.build`, Zig caches/output, `_build`, `.stack-work`, `dist-newstyle`, `_opam`; Composer, Bundler, Go, Pub and other package caches |
-| Managed tool installations | mise/asdf `installs` and `downloads`, SDKMAN `candidates`, nvm Node versions, pyenv/rbenv versions, uv Python installations |
+| Other language ecosystems | `.dart_tool`, `Pods`, `.build`, Zig caches/output, `_build`, `.stack-work`, `dist-newstyle`, `_opam`, `.terraform`, `.direnv`; Composer, Bundler, Go, Pub and other package caches |
+| Managed tool installations | mise/asdf `installs` and `downloads`, SDKMAN `candidates`, nvm/fnm/volta/proto Node & tool versions, pyenv/rbenv/goenv/rye/fvm versions, Go `~/sdk`, uv Python & tools, Android SDK (`build-tools`, `ndk`, `platforms`), IDE extensions (`~/.vscode`, `~/.cursor`, `~/.antigravity`, `~/.windsurf`), JetBrains Toolbox apps, Steam `compatdata`/`common` |
 | Standalone user tools | Direct regular files in `~/.local/bin`, `${CARGO_HOME:-~/.cargo}/bin`, and `${XDG_DATA_HOME:-~/.local/share}/claude/versions` |
 | Application and backup containers | `/opt`, `~/opt`, `~/.local/opt`, `/var/backups`, `~/Backups`, `~/backups`, `~/备份` |
 | User application files | `${XDG_CACHE_HOME:-~/.cache}`, `${XDG_DATA_HOME:-~/.local/share}`, `${XDG_CONFIG_HOME:-~/.config}`, `${XDG_STATE_HOME:-~/.local/state}` |
+| Common project/worktree containers | `~/worktrees`, `~/.worktrees`, `~/Projects`, `~/projects`, `~/work`, `~/workspace`, `~/workspaces`, `~/src`, `~/code`, `~/dev`, `~/repos`, `~/GitHub`, `~/Documents/GITHUB`, and other conventional developer paths; early traversal does not make unrelated files eligible |
+| AI application homes | `~/.codex`, `~/.claude`, `~/.gemini`, `~/.cursor`, `~/.continue`, `~/.opencode`, `~/.ollama`, and other known agent homes. Absolute overrides such as `CODEX_HOME` and `CLAUDE_CONFIG_DIR` are also eligible. |
 | Flatpak application files | `~/.var/app/<app-id>`, including the application's configuration, data and cache directories |
+
+Linked Git worktrees are independent deduplication scopes, including checkouts
+inside an AI application's home. Known agent `worktrees`, `worktree` and
+`workspaces` directories are traversed before their parent homes, including
+custom absolute agent-home overrides. Matching file ranges can be shared between
+linked worktrees, their main checkout, and other eligible application scopes on
+the same writable Btrfs filesystem. Explicit `--root` limits still apply.
 
 A directory with a regular `README.md` file is recognized even without `.git`;
 the README name is matched without ASCII case sensitivity. Removing `.git`
