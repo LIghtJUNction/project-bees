@@ -1,5 +1,6 @@
 """Unprivileged bounded tests: never scan a host mount or require Btrfs."""
 from pathlib import Path
+import fcntl
 import signal
 import sqlite3
 import subprocess
@@ -27,10 +28,30 @@ with tempfile.TemporaryDirectory() as tmp:
         seed.execute("insert into chunks values(1,0,4096,123)")
     assert 'running=0 requested=1 paused=0' in control('pause')
     assert 'requested=1' in control('pause')
+    daemon_args = [str(binary), '--state-dir', str(state), '--root', str(root), '--interval', '1', '--psi-limit', '0']
     with (Path(tmp) / 'log').open('w') as log:
-        daemon = subprocess.Popen([str(binary), '--state-dir', str(state), '--root', str(root), '--interval', '1', '--psi-limit', '0'], stdout=log, stderr=log)
+        # Hold exactly the transient locks acquired by a control/status command
+        # when no daemon is running. Startup must wait for the control command
+        # instead of mistaking its temporary probe for another daemon.
+        daemon = None
         try:
+            with (state / 'control.lock').open('r+') as guard, (state / 'lock').open('r+') as probe:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+                fcntl.flock(probe, fcntl.LOCK_EX)
+                daemon = subprocess.Popen(daemon_args, stdout=log, stderr=log)
+                try:
+                    daemon.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise AssertionError(f'daemon exited during status probe: {daemon.returncode}: {(Path(tmp) / "log").read_text()}')
+            # Closing the probe before the guard mirrors the status command.
             wait_for('running=1 requested=1 paused=1')
+            # A real second daemon must still fail promptly, without changing
+            # the running daemon's request or acknowledgement.
+            duplicate = subprocess.run(daemon_args, capture_output=True, text=True, timeout=5)
+            assert duplicate.returncode == 1 and 'cannot lock index' in duplicate.stderr, duplicate
+            assert 'running=1 requested=1 paused=1' in control('status')
             db = sqlite3.connect(state / 'index.sqlite3')
             assert db.execute('pragma integrity_check').fetchone() == ('ok',)
             # Paused daemon sleeps; Linux process CPU ticks stay essentially fixed.
@@ -60,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert db.execute('pragma integrity_check').fetchone() == ('ok',)
             db.close()
         finally:
-            if daemon.poll() is None:
+            if daemon is not None and daemon.poll() is None:
                 daemon.send_signal(signal.SIGTERM)
                 daemon.wait(timeout=5)
     # A clean --once run can reopen the committed index after resume.
