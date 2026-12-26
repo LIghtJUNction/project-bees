@@ -1771,11 +1771,20 @@ public:
 		do {
 			Fd guard = open((state + "/control.lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
 			if (!guard || flock(guard, LOCK_EX) < 0) throw std::runtime_error("cannot lock scan control");
-			if (auto_pause && pressure.sample(std::chrono::duration<double>(now.time_since_epoch()).count(), read_pressure(psi_path)))
-				control_marker(state + "/auto-pause");
-			if (auto_pause_io && io_pressure.sample(std::chrono::duration<double>(now.time_since_epoch()).count(),
-				read_pressure(io_psi_path, "full", "avg60")))
-				control_marker(state + "/auto-pause-io");
+			now = std::chrono::steady_clock::now();
+			const double ts = std::chrono::duration<double>(now.time_since_epoch()).count();
+			if (auto_pause) {
+				const auto mem_psi = read_pressure(psi_path);
+				if (pressure.sample(ts, mem_psi)) control_marker(state + "/auto-pause");
+				else if (fs::exists(state + "/auto-pause") && pressure.ready_to_resume(ts, mem_psi))
+					fs::remove(state + "/auto-pause");
+			}
+			if (auto_pause_io) {
+				const auto io_psi = read_pressure(io_psi_path, "full", "avg60");
+				if (io_pressure.sample(ts, io_psi)) control_marker(state + "/auto-pause-io");
+				else if (fs::exists(state + "/auto-pause-io") && io_pressure.ready_to_resume(ts, io_psi))
+					fs::remove(state + "/auto-pause-io");
+			}
 			paused = fs::exists(state + "/pause") || fs::exists(state + "/auto-pause") || fs::exists(state + "/auto-pause-io");
 			if (paused && !fs::exists(state + "/paused")) control_marker(state + "/paused");
 			else if (!paused) fs::remove(state + "/paused");

@@ -8,7 +8,7 @@
 
 // Inject monotonic seconds and PSI samples; missing data cannot rearm.
 class PressurePause {
-	std::optional<double> since, last;
+	std::optional<double> since, calm_since, last;
 	bool armed = true;
 
 public:
@@ -32,6 +32,26 @@ public:
 			}
 		} else {
 			since.reset();
+		}
+		return false;
+	}
+
+	bool ready_to_resume(double now, std::optional<double> value,
+		double threshold = 5.0, double hold_seconds = 30.0)
+	{
+		if (!value || !std::isfinite(*value) || *value < 0 || *value > 100) {
+			calm_since.reset();
+			return false;
+		}
+		if (*value <= threshold) {
+			if (!calm_since) calm_since = now;
+			if (now - *calm_since >= hold_seconds) {
+				calm_since.reset();
+				armed = true;
+				return true;
+			}
+		} else {
+			calm_since.reset();
 		}
 		return false;
 	}
