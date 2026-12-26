@@ -1698,6 +1698,21 @@ class Index {
 
 	void exec(const char *sql) { check(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr), db.get()); }
 
+	void reclaim_freelist()
+	{
+		auto *sql = db.get();
+		Statement mode(sql, "PRAGMA auto_vacuum");
+		const Integer auto_vacuum = mode.next() ? mode.number(0) : 0;
+		mode.reset();
+		if (auto_vacuum != 2) return;
+		Statement free_stmt(sql, "PRAGMA freelist_count");
+		const Integer free_pages = free_stmt.next() ? free_stmt.number(0) : 0;
+		free_stmt.reset();
+		if (free_pages >= 1024) {
+			exec("PRAGMA incremental_vacuum(4096)");
+		}
+	}
+
 	void publish()
 	{
 		activity.io_backoff_seconds = pacer.backoff_seconds();
@@ -1728,6 +1743,8 @@ public:
 		db.reset(connection);
 		check(code, db.get());
 		check(sqlite3_busy_timeout(db.get(), 5000), db.get());
+		// Effective on new databases and after an offline VACUUM.
+		exec("PRAGMA auto_vacuum = INCREMENTAL;");
 		exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"
 			"PRAGMA cache_size = -8192; PRAGMA temp_store = FILE; PRAGMA foreign_keys = ON;"
 			"CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, path TEXT UNIQUE, root TEXT,"
@@ -1971,6 +1988,9 @@ public:
 			prune_repositories.bind(1, round).run();
 		}
 		release_tx();
+		if (complete && !stopping) {
+			reclaim_freelist();
+		}
 		publish();
 		std::cout << "scan repositories=" << activity.repositories << " hashed_files=" << activity.hashed_files
 			<< " indexed_chunks=" << activity.indexed_chunks
